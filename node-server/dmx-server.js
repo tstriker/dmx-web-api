@@ -22,12 +22,15 @@ const io = new Server(8090, {
 io.on("connection", socket => {
     socket.on("update", ({data, replace}) => {
         if (replace) {
-            for (let i = 1; i <= 255; i++) {
-                let val = parseInt(data[i]);
+            for (let i = 1; i <= 512; i++) {
+                let val = Number(data[i]);
                 if (val >= 0 && val <= 255) {
-                    data[i] = data[i] || 0;
+                    data[i] = val;
                 } else {
-                    console.log(`Channel ${i} out of bounds: ${data[i]}`);
+                    if (data[i] !== undefined) {
+                        console.log(`Channel ${i} out of bounds: ${data[i]}`);
+                    }
+                    data[i] = 0;
                 }
             }
         }

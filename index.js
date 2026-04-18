@@ -203,6 +203,7 @@ export class DMX {
 
     async _sendLoop() {
         clearTimeout(this._sendTimeout);
+        const start = performance.now();
 
         let connected = this.port?.connected;
         if (this.backend && connected != this.connected) {
@@ -223,7 +224,10 @@ export class DMX {
 
         // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that), so best we can
         // hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
-        this._sendTimeout = setTimeout(() => this._sendLoop(), 25);
+        // We subtract the elapsed time of tick() to maintain a steady ~40fps rate without drifting
+        const elapsed = performance.now() - start;
+        const delay = Math.max(0, 25 - elapsed);
+        this._sendTimeout = setTimeout(() => this._sendLoop(), delay);
     }
 
     async update(data) {
@@ -232,10 +236,9 @@ export class DMX {
             // for 0-indexing. as a result we need to grab from the 1st position
             this.data.set(data.subarray(1, 513));
         } else {
-            for (const ch in data) {
-                const val = data[ch];
-                const chInt = parseInt(ch, 10);
-                const valInt = parseInt(val, 10);
+            for (const [ch, val] of Object.entries(data)) {
+                const chInt = Number(ch);
+                const valInt = Number(val);
 
                 if (chInt < 1 || chInt > 512) {
                     console.error(`Channel should be between 1 and 512. Received ${ch}`);

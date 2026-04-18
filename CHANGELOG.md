@@ -1,3 +1,7 @@
+# 0.3.1
+
+-   Minor perf tweaks
+
 # 0.2.11
 
 -   Fix reconnecting when we don't send any data
