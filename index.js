@@ -95,7 +95,9 @@ export class DMX {
         this.data = new Uint8Array(512);
         this.writer = null;
         this.onTick = null;
-        this._sendTimeout = null;
+        this._interval = null;
+        this._retryAt = 0;
+        this._busy = false;
 
         // which connector are we connecting to in case if there are several
         // there is no meaningful way to tell them apart, so we just grab first/second/etc and the person running lights
@@ -106,7 +108,6 @@ export class DMX {
         this.backendClass = null;
         this.backend = null;
         this.connected = false;
-        this.retry = false;
         this.id = Math.round(Math.random() * 100000);
     }
 
@@ -169,7 +170,11 @@ export class DMX {
         }
 
         if (!this.manualTicks) {
-            this._sendLoop();
+            if (!this._interval) {
+                // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that),
+                // so best we can hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
+                this._interval = setInterval(() => this._sendLoop(), 25);
+            }
         }
         return this.writer != null;
     }
@@ -184,50 +189,49 @@ export class DMX {
                 console.error(error);
 
                 this.writer = null;
-                this.retry = true;
+                this._retryAt = Date.now();
             });
         }
 
-        if (!this.writer && this.retry) {
+        if (!this.writer && this._retryAt && Date.now() > this._retryAt) {
             // if we have lost writer and are not already in the middle of trying to connect
             // we don't ask for permission as we assume we had it before
-            this.retry = false;
+            this._retryAt = 0;
             await this.connect(this.onTick, this.backendClass);
 
             if (!this.writer) {
                 console.info("Reconnect failed. Retrying in 300ms.");
-                setTimeout(() => (this.retry = true), 300);
+                this._retryAt = Date.now() + 300;
             }
         }
     }
 
     async _sendLoop() {
-        clearTimeout(this._sendTimeout);
-        const start = performance.now();
-
-        let connected = this.port?.connected;
-        if (this.backend && connected != this.connected) {
-            // trigger backend reset when connection changes
-            // this affects buffered backend and fixes reconnect
-            this.backend.onUpdate();
+        if (this._busy) {
+            return;
         }
-        this.connected = connected;
+        this._busy = true;
 
-        let doNotSend = false;
-        if (this.onTick) {
-            doNotSend = this.onTick(connected);
-        }
-        if (doNotSend !== true) {
-            // onTick callback can decide that it's not ready just yet
-            await this.tick();
-        }
+        try {
+            let connected = Boolean(this.port?.connected);
+            if (this.backend && connected != this.connected) {
+                // trigger backend reset when connection changes
+                // this affects buffered backend and fixes reconnect
+                this.backend.onUpdate();
+            }
+            this.connected = connected;
 
-        // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that), so best we can
-        // hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
-        // We subtract the elapsed time of tick() to maintain a steady ~40fps rate without drifting
-        const elapsed = performance.now() - start;
-        const delay = Math.max(0, 25 - elapsed);
-        this._sendTimeout = setTimeout(() => this._sendLoop(), delay);
+            let doNotSend = false;
+            if (this.onTick) {
+                // call the callback - it might decide that we are not ready yet to talk to the dongle
+                doNotSend = this.onTick(connected);
+            }
+            if (!doNotSend) {
+                await this.tick();
+            }
+        } finally {
+            this._busy = false;
+        }
     }
 
     async update(data) {
@@ -265,7 +269,10 @@ export class DMX {
     }
 
     async close() {
-        clearTimeout(this._sendTimeout);
+        if (this._interval) {
+            clearInterval(this._interval);
+            this._interval = null;
+        }
         await this.disconnect();
     }
 }
