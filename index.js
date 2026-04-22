@@ -90,7 +90,7 @@ export class DirectBackend extends SerialBackend {
 export class DMX {
     static backends = [BufferedBackend, DirectBackend];
 
-    constructor(connectorIdx, manualTicks) {
+    constructor(connectorIdx, manualTicks, setIntervalFunction) {
         this.port = null;
         this.data = new Uint8Array(512);
         this.writer = null;
@@ -98,6 +98,7 @@ export class DMX {
         this._interval = null;
         this._retryAt = 0;
         this._busy = false;
+        this.setIntervalFunction = setIntervalFunction || setInterval;
 
         // which connector are we connecting to in case if there are several
         // there is no meaningful way to tell them apart, so we just grab first/second/etc and the person running lights
@@ -173,7 +174,8 @@ export class DMX {
             if (!this._interval) {
                 // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that),
                 // so best we can hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
-                this._interval = setInterval(() => this._sendLoop(), 25);
+                let sendLoop = this._sendLoop.bind(this);
+                this._interval = this.setIntervalFunction(sendLoop, 25);
             }
         }
         return this.writer != null;
