@@ -191,6 +191,8 @@ export class DMX {
                 console.error(error);
 
                 this.writer = null;
+                this.port.close();
+
                 this._retryAt = Date.now();
             });
         }
