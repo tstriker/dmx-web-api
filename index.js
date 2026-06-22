@@ -21,9 +21,17 @@ export class BufferedBackend extends SerialBackend {
     static type = "buffered";
     static label = "Buffered (pro version)";
 
-    constructor(port, writer) {
+    constructor(port, writer, minInterval = 25) {
         super(port, writer);
         this.same = 0;
+        this.lastWriteAt = 0;
+        // writer.write()/writer.ready on a buffered FTDI stack are fire-and-forget: 
+        // write() resolves once the chunk is handed to the OS
+        // and ready reflects the WritableStream's own queue, not the dongle. Neither waits for
+        // bytes to clock out, so we throttle by wall-clock instead. Default 25ms = 40fps, the
+        // DMX spec ceiling that Enttec Pro handles fine. Slower dongles
+        // corrupt at that rate - pass a larger minInterval for those until it stays clean.
+        this.minInterval = minInterval;
         // PERFORMANCE: Pre-allocate the buffer once to avoid creating new arrays on every frame.
         // The buffer includes the DMXking protocol header and footer.
         // [header(5), data(512), footer(1)]
@@ -44,6 +52,15 @@ export class BufferedBackend extends SerialBackend {
         if (this.same > 3 || !this.writer) {
             return;
         }
+
+        if (Date.now() - this.lastWriteAt < this.minInterval) {
+            // wall-clock floor: the only reliable pacing we have. Drop frames that arrive
+            // sooner than the dongle can physically drain, regardless of how fast we're ticked
+            // or how eagerly the OS buffers writes. The latest data goes out on the next eligible
+            // tick; the Pro dongle keeps re-emitting the last frame from its own buffer meanwhile.
+            return;
+        }
+        this.lastWriteAt = Date.now();
 
         // This counter ensures the final state is sent multiple times to mitigate dropped frames.
         this.same += 1;
@@ -90,7 +107,7 @@ export class DirectBackend extends SerialBackend {
 export class DMX {
     static backends = [BufferedBackend, DirectBackend];
 
-    constructor(connectorIdx, manualTicks, setIntervalFunction) {
+    constructor(connectorIdx, manualTicks, setIntervalFunction, minInterval) {
         this.port = null;
         this.data = new Uint8Array(512);
         this.writer = null;
@@ -99,6 +116,9 @@ export class DMX {
         this._retryAt = 0;
         this._busy = false;
         this.setIntervalFunction = setIntervalFunction || setInterval;
+        // minimum ms between frames actually written to the dongle (buffered backend).
+        // bump this up if a slow/clone dongle flickers or corrupts. undefined = backend default.
+        this.minInterval = minInterval;
 
         // which connector are we connecting to in case if there are several
         // there is no meaningful way to tell them apart, so we just grab first/second/etc and the person running lights
@@ -167,21 +187,21 @@ export class DMX {
         this.onTick = onTick;
         this.backendClass = backendClass;
         if (this.backendClass) {
-            this.backend = new this.backendClass(this.port, this.writer);
+            this.backend = new this.backendClass(this.port, this.writer, this.minInterval);
         }
 
         if (!this.manualTicks) {
             if (!this._interval) {
                 // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that),
                 // so best we can hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
-                let sendLoop = this._sendLoop.bind(this);
-                this._interval = this.setIntervalFunction(sendLoop, 25);
+                let ticker = this.tick.bind(this);
+                this._interval = this.setIntervalFunction(ticker, 25);
             }
         }
         return this.writer != null;
     }
 
-    async tick() {
+    async writeTick() {
         if (this.writer && this.backend) {
             // if we are ready and we know who to send signals to
             await this.backend.sendSignal(this.data).catch(error => {
@@ -210,7 +230,7 @@ export class DMX {
         }
     }
 
-    async _sendLoop() {
+    async tick() {
         if (this._busy) {
             return;
         }
@@ -231,7 +251,7 @@ export class DMX {
                 doNotSend = this.onTick(connected);
             }
             if (!doNotSend) {
-                await this.tick();
+                await this.writeTick();
             }
         } finally {
             this._busy = false;
