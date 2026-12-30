@@ -1,3 +1,39 @@
+// a dongle that stops draining leaves ready/write/setSignals pending instead of rejecting, and a
+// pending write holds the tick loop's busy flag - the universe then goes quiet with nothing in the
+// console. cap the wait so writeTick can tear the port down and reconnect instead
+const WRITE_TIMEOUT = 2000;
+
+// getPorts() hands every DMX instance the same SerialPort object, so a close started by one
+// connector is still in flight for the next one - and open() and close() both throw while a close is
+// running. track them by port so we can hold off instead of starting a second close
+const _closingPorts = new Map();
+
+function _closePort(port) {
+    let closing = _closingPorts.get(port);
+
+    if (!closing) {
+        // close() throws synchronously on a port that's already closed rather than rejecting, so the
+        // .catch() below never gets the chance to attach - start it inside a promise instead
+        closing = Promise.resolve()
+            .then(() => port.close())
+            .catch(error => console.error(error))
+            .finally(() => _closingPorts.delete(port));
+        _closingPorts.set(port, closing);
+    }
+
+    return closing;
+}
+
+function _withTimeout(promise, label, timeout = WRITE_TIMEOUT) {
+    let timer = null;
+    return Promise.race([
+        promise,
+        new Promise((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeout}ms`)), timeout);
+        }),
+    ]).finally(() => clearTimeout(timer));
+}
+
 class Backend {
     label = "";
     init() {}
@@ -13,6 +49,16 @@ export class SerialBackend extends Backend {
         super();
         this.port = port;
         this.writer = writer;
+    }
+
+    async _write(buffer) {
+        await _withTimeout(this.writer.ready, "writer.ready");
+        await _withTimeout(this.writer.write(buffer), "writer.write");
+    }
+
+    async _setBreak(on) {
+        // the break signal marks the start of a DMX frame
+        await _withTimeout(this.port.setSignals({break: on, requestToSend: false}), "port.setSignals");
     }
 }
 
@@ -68,8 +114,7 @@ export class BufferedBackend extends SerialBackend {
         // The DMX channel data is placed after the 5-byte header.
         this.buffer.set(data, 5);
 
-        await this.writer.ready;
-        await this.writer.write(this.buffer);
+        await this._write(this.buffer);
     }
 }
 
@@ -96,11 +141,9 @@ export class DirectBackend extends SerialBackend {
         // The data is placed after the 1-byte start code.
         this.buffer.set(data, 1);
 
-        await this.writer.ready;
-        // The 'break' signal is part of the DMX protocol to signify the start of a new frame.
-        await this.port.setSignals({break: true, requestToSend: false});
-        await this.port.setSignals({break: false, requestToSend: false});
-        await this.writer.write(this.buffer);
+        await this._setBreak(true);
+        await this._setBreak(false);
+        await this._write(this.buffer);
     }
 }
 
@@ -130,6 +173,69 @@ export class DMX {
         this.backend = null;
         this.connected = false;
         this.id = Math.round(Math.random() * 100000);
+    }
+
+    async _releasePort() {
+        // the writer holds a lock on port.writable: close() rejects while it's held, and every later
+        // getWriter() throws, so a writer dropped by reference alone strands the port for the life of
+        // the page. release the lock first, and forget the handle either way - getPorts() hands us a
+        // fresh one for the same device on the next attempt
+        let writer = this.writer;
+        let port = this.port;
+        this.writer = null;
+        this.port = null;
+        this.backend = null;
+        this.connected = false;
+
+        if (writer) {
+            try {
+                writer.releaseLock();
+            } catch (error) {
+                console.error(error);
+            }
+        }
+
+        if (port) {
+            // deliberately not awaited: a close that never lands would strand the tick loop. connect()
+            // watches _closingPorts and holds off on the port until this one settles
+            _closePort(port);
+        }
+    }
+
+    async _openPort(port) {
+        try {
+            await port.open({
+                baudRate: 250000,
+                dataBits: 8,
+                stopBits: 2,
+                parity: "none",
+            });
+        } catch (error) {
+            if (error.name != "InvalidStateError") {
+                // invalid state error is when the port is already open, which is fine by us - we still
+                // want the writer below. anything else and there's nothing to talk to
+                console.error(error);
+                return;
+            }
+        }
+
+        if (!port.writable) {
+            // open() reported the port as already open, but one that is mid-close or being opened by
+            // another connector has no writable stream yet. leave it alone and come back for it
+            this._retryAt = Date.now() + 300;
+            return;
+        }
+
+        this.port = port;
+        try {
+            this.writer = port.writable.getWriter();
+        } catch (error) {
+            // the stream is locked by a writer we failed to release. drop the port so the next
+            // attempt starts from a clean handle
+            console.error(error);
+            this._retryAt = Date.now() + 300;
+            await this._releasePort();
+        }
     }
 
     async canAccess() {
@@ -164,22 +270,14 @@ export class DMX {
             }
 
             if (ports[this.connectorIdx]) {
-                const port = ports[this.connectorIdx];
-                try {
-                    await port.open({
-                        baudRate: 250000,
-                        dataBits: 8,
-                        stopBits: 2,
-                        parity: "none",
-                    });
-                    this.port = port;
-                    this.writer = await this.port.writable.getWriter();
-                } catch (e) {
-                    if (e.name != "InvalidStateError") {
-                        // invalid state error is when port is already open, which is fine by us.
-                        // Anything else we throw
-                        console.error(e);
-                    }
+                let port = ports[this.connectorIdx];
+
+                if (_closingPorts.has(port)) {
+                    // a teardown is still closing this port and opening it now throws. leave the writer
+                    // unset and have the tick loop come back once the close lands
+                    this._retryAt = Date.now() + 300;
+                } else {
+                    await this._openPort(port);
                 }
             }
         }
@@ -204,17 +302,18 @@ export class DMX {
     async writeTick() {
         if (this.writer && this.backend) {
             // if we are ready and we know who to send signals to
-            await this.backend.sendSignal(this.data).catch(error => {
+            try {
+                await this.backend.sendSignal(this.data);
+            } catch (error) {
                 // Note: the failure message will appear in the logs a few times as we are not doing blocking requests
                 // here and so we might try issuing a bunch of sendSignals before we catch up with the fact that
-                // the dongle is gone
+                // the dongle is gone. a try/catch rather than .catch() because a backend talking to a port that
+                // has gone can throw on the way out instead of rejecting
                 console.error(error);
 
-                this.writer = null;
-                this.port.close();
-
+                await this._releasePort();
                 this._retryAt = Date.now();
-            });
+            }
         }
 
         if (!this.writer && this._retryAt && Date.now() > this._retryAt) {
@@ -284,12 +383,7 @@ export class DMX {
     }
 
     async disconnect() {
-        if (this.writer) {
-            const writer = this.writer;
-            this.writer = null;
-            await writer.close();
-            await this.port.close();
-        }
+        await this._releasePort();
     }
 
     async close() {

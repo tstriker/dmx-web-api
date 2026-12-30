@@ -1,3 +1,22 @@
+# 0.3.2
+
+-   Fix a lost connection never coming back without a page reload. The writer's
+    lock on `port.writable` was dropped by reference but never released, so
+    `port.close()` rejected, the reopen hit `InvalidStateError` and bailed
+    before acquiring a writer, and the retry loop spun every 300ms forever.
+-   Track in-flight closes by port. `getPorts()` hands every connector the same
+    `SerialPort` object, so closing one universe's port and immediately
+    reconnecting had the new connector open a port the old one was still
+    closing - `open()` then reported `InvalidStateError`, left `port.writable`
+    null, and the teardown that followed threw "a call to close() is already in
+    progress".
+-   Never treat `InvalidStateError` from `open()` as a working port on its own.
+    Check `writable` before reaching for a writer, and retry if it isn't there.
+-   Time out `ready`/`write`/`setSignals`. On macOS a suspended bus leaves them
+    pending instead of rejecting, which strands `tick`'s busy flag and takes the
+    universe silent with nothing in the console. `close()` is deliberately not
+    timed out - abandoning one is what let a second start on the same port.
+
 # 0.3.1
 
 -   Minor perf tweaks
