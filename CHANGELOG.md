@@ -1,5 +1,8 @@
 # 0.3.2
 
+-   Fix `connect()` throwing "Illegal invocation" in the browser. `setInterval`
+    was called as a method of the `DMX` instance, so the tick loop never
+    started.
 -   Fix a lost connection never coming back without a page reload. The writer's
     lock on `port.writable` was dropped by reference but never released, so
     `port.close()` rejected, the reopen hit `InvalidStateError` and bailed

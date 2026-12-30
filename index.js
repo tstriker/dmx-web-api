@@ -293,7 +293,9 @@ export class DMX {
                 // Note: DMX protocol operates at max 44fps (but 40fps is safer as enttec pushes for that),
                 // so best we can hope for is a frame every 25ms https://en.wikipedia.org/wiki/DMX512
                 let ticker = this.tick.bind(this);
-                this._interval = this.setIntervalFunction(ticker, 25);
+                // called detached, as the browser's setInterval throws "Illegal invocation" when invoked as our method
+                let setIntervalFunction = this.setIntervalFunction;
+                this._interval = setIntervalFunction(ticker, 25);
             }
         }
         return this.writer != null;

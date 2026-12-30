@@ -3,6 +3,12 @@
     "version": "0.3.2",
     "description": "Talk DMX via USB directly in the browser (Chrome only for now)",
     "main": "index.js",
+    "files": [
+        "index.js",
+        "node-server",
+        "!node-server/node_modules",
+        "CHANGELOG.md"
+    ],
     "repository": {
         "type": "git",
         "url": "git+https://github.com/tstriker/dmx-web-api.git"
